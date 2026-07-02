@@ -57,7 +57,7 @@ role = "uplink"
 [[capsule]]
 name = "sage"
 source = "@unicity-astrid/sage"
-version = "0.1.0"
+version = "0.2.0"
 [capsule.env]
 interaction_mode = "repl"          # you run `claude` directly (the plugin), not Astrid-driven headless
 auth_mode = "subscription"         # Claude Code uses your subscription; no API key
@@ -66,7 +66,7 @@ auth_mode = "subscription"         # Claude Code uses your subscription; no API 
 [[capsule]]
 name = "sage-mcp"
 source = "@unicity-astrid/sage"
-version = "0.1.0"
+version = "0.2.0"
 # policy_rules defaults to "" (no extra per-principal rules); the managed
 # settings gate is the primary policy plane. Set a JSON array of capsule-side
 # argument-level rules here if desired (see sage-mcp policy docs).
@@ -76,7 +76,7 @@ version = "0.1.0"
 [[capsule]]
 name = "sage-install"
 source = "@unicity-astrid/sage"
-version = "0.1.0"
+version = "0.2.0"
 
 # Capsule-authoring forge: the self-contained authoring Skill + tools so a
 # fresh Claude knows how to build a capsule (SDK, WIT, Capsule.toml).

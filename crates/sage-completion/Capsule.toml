@@ -1,6 +1,6 @@
 [package]
 name = "sage-completion"
-version = "0.1.0"
+version = "0.2.0"
 description = "Anthropic API LLM provider (per-turn completion, bypasses Agent SDK credit)"
 authors = [
     "Joshua J. Bouw <dev@joshuajbouw.com>",
