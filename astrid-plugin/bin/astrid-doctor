@@ -55,6 +55,26 @@ emit() {
   fi
 }
 
+# Return 0 if the `astrid --version` string denotes Astrid >= 0.9.0, else 1.
+# Per-principal provisioning (`astrid init --principal`) landed in 0.9.0; on
+# <= 0.8 that command ignores --principal and installs under `default`, so we
+# must NOT offer it there. Parsing is defensive: we pull the first dotted
+# numeric token (major.minor[.patch]) out of whatever `--version` printed and
+# compare major.minor. Anything we cannot parse is treated as OLD (fail toward
+# "tell the user to upgrade" rather than offering a harmful init).
+astrid_version_ge_090() {
+  _sem="$(printf '%s' "${1:-}" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1)"
+  [ -n "$_sem" ] || return 1
+  _maj="${_sem%%.*}"
+  _rest="${_sem#*.}"
+  _min="${_rest%%.*}"
+  case "$_maj" in ''|*[!0-9]*) return 1 ;; esac
+  case "$_min" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$_maj" -gt 0 ] && return 0
+  [ "$_maj" -eq 0 ] && [ "$_min" -ge 9 ] && return 0
+  return 1
+}
+
 # astrid not installed — actionable, non-fatal. Surface the plugin's installer
 # so the agent can offer to run it in-conversation. This IS the consent surface:
 # bin/astrid-up can't install at MCP-server boot (no TTY, stdout is JSON-RPC), so
@@ -81,6 +101,67 @@ if [ -z "$PRINCIPAL" ] && [ -x "$ASTRID" ]; then
 fi
 [ -n "$PRINCIPAL" ] || PRINCIPAL="default"
 
+# --- Per-principal provisioning check (filesystem, NOT `astrid status`) --------
+# Capsules install PER PRINCIPAL under
+#   $ASTRID_HOME/home/<principal>/.local/capsules/<capsule-name>/
+# (the CLI's resolve_target_dir_for: home.principal_home(p).capsules_dir()/<id>,
+# where <id> is the capsule's bare Capsule.toml package name). The sage-mcp
+# broker is the tool backplane: absent for THIS principal ⇒ 'tools/list' is
+# empty and the session has no Astrid tools. We check the filesystem directly
+# rather than parsing `astrid status`, whose capsule list reflects the
+# operator's default CLI context — the WRONG principal's view for a scoped
+# session such as 'claude-code'. This check is daemon-independent, so it fires
+# even during the cold-start race before the daemon is reachable — exactly when
+# a fresh plugin user most needs to be told their tools aren't provisioned yet.
+ASTRID_HOME_DIR="${ASTRID_HOME:-$HOME/.astrid}"
+BROKER_DIR="$ASTRID_HOME_DIR/home/$PRINCIPAL/.local/capsules/sage-mcp"
+
+if [ ! -d "$BROKER_DIR" ]; then
+  # Not provisioned for this principal. Provisioning is
+  #   astrid init --distro sage --principal <p>
+  # which landed in astrid 0.9.0. On <= 0.8 that command IGNORES --principal and
+  # installs under `default` (the wrong identity), so the offer is version-gated:
+  # >= 0.9.0 offers init; older tells the user to upgrade first. This is the
+  # consent surface — the doctor OFFERS, the human decides. bin/astrid-up never
+  # runs init (no TTY, and its stdout is the JSON-RPC transport).
+  VER_RAW="$("$ASTRID" --version 2>/dev/null || true)"
+  VER="$(printf '%s' "$VER_RAW" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1)"
+  if astrid_version_ge_090 "$VER_RAW"; then
+    emit "Astrid agent — principal '$PRINCIPAL'.
+
+Astrid tools are NOT provisioned for this principal. The sage-mcp broker (the
+MCP tool backplane) is not installed under '$PRINCIPAL', so 'tools/list' comes
+back empty and this session has no Astrid tools yet.
+
+Fix: provision the governed tool set for this principal by running
+
+    astrid init --distro sage --principal $PRINCIPAL
+
+which installs the broker plus the fs/http/system/skills tool capsules for
+'$PRINCIPAL'. Offer to run this for the user and run it once they agree — do
+NOT run it silently; installing tools is the human's decision."
+    exit 0
+  else
+    emit "Astrid agent — principal '$PRINCIPAL'.
+
+Astrid tools are NOT provisioned for this principal, and per-principal
+provisioning requires Astrid >= 0.9.0 (this Astrid reports ${VER:-an older, unrecognised version}).
+On <= 0.8, 'astrid init --principal' ignores the principal and installs under
+'default' — the wrong identity — so provisioning now would be actively harmful.
+
+Fix: upgrade Astrid first —
+
+    brew upgrade astrid        (or: astrid update)
+
+then provision this principal:
+
+    astrid init --distro sage --principal $PRINCIPAL
+
+Offer these steps to the user; do not run them silently."
+    exit 0
+  fi
+fi
+
 # Probe the daemon (read-only). `astrid status` exits 0 either way, so we
 # read its text. Give the wrapper's boot a brief moment (~2s) in case the
 # hook fires before the daemon finishes coming up.
@@ -106,18 +187,12 @@ fi
 # Parse the status report.
 PIDLINE="$(printf '%s' "$STATUS" | grep '(PID' | head -n1 | sed 's/^[[:space:]]*//')"
 CAPCOUNT="$(printf '%s' "$STATUS" | grep -i 'Capsules:' | head -n1 | sed 's/^[[:space:]]*//')"
-CAPNAMES="$(printf '%s' "$STATUS" | sed -n 's/^[[:space:]]*-[[:space:]]*//p')"
 
-has_capsule() { printf '%s\n' "$CAPNAMES" | grep -qiE "$1"; }
-
-# Broker + uplink presence drive the tool-readiness verdict.
-BROKER_NOTE=""
-if has_capsule 'sage-mcp'; then
-  BROKER_NOTE="MCP broker:  sage-mcp loaded — Astrid tools are served."
-else
-  BROKER_NOTE="MCP broker:  MISSING — sage-mcp is not loaded, so 'tools/list' will be empty.
-             Install it so 'astrid.v1.request.mcp.*' is answered."
-fi
+# Broker verdict comes from the per-principal filesystem check above, which is
+# authoritative for THIS principal; reaching here means it is provisioned. We
+# deliberately do NOT read the broker's load state from `astrid status`, whose
+# capsule list is the operator's default-context view, not this principal's.
+BROKER_NOTE="MCP broker:  sage-mcp provisioned for '$PRINCIPAL' — Astrid tools are served."
 
 INGRESS_NOTE="First-call note: tool *calls* are confused-deputy gated by sage-mcp's
              trusted_ingress_ids allow-set (tools/list is ungated). If calls come
