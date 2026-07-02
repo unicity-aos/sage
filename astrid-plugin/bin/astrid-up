@@ -80,20 +80,73 @@ if ! daemon_live; then
   # stdio; both streams silenced so nothing can reach the MCP stdout stream.
   ( "$DAEMON" --ephemeral </dev/null >/dev/null 2>&1 & )
 
-  # Wait for readiness (~10s budget, matching the CLI's own boot poll). The
-  # sleep is guarded: a strict/busybox `sleep` that rejects fractional
-  # seconds must not abort the script under `set -e`.
+  # Wait for the daemon to become ready. Budget ~22s: comfortably under Claude
+  # Code's hard MCP-connect abort (measured in the MCP log at 30s after this
+  # server process is spawned), but long enough to ride out a COLD first boot,
+  # where wasmtime compiles a freshly installed distro's capsules and readiness
+  # runs well past the old ~10s budget. That cold-first-run case is exactly when
+  # a new user's very first governed session would otherwise come up toolless
+  # (fresh install + first launch is the guaranteed cold-compile path).
+  #
+  # The sleep is guarded the same way the original loop guarded it -- a
+  # strict/busybox `sleep` that rejects fractional seconds must not abort the
+  # script under `set -e`. But it must ALSO not silently stretch the budget: 440
+  # whole-second sleeps would be ~440s and blow far past the connect deadline.
+  # So probe fractional-sleep support ONCE (same `sleep 0.05 2>/dev/null` test
+  # the original used per-iteration) and pick a cadence that lands on ~22s worst
+  # case either way, deriving the ~5s progress heartbeat from the same probe:
+  #   fractional sleep (50ms): 440 iterations x 0.05s = ~22s, heartbeat every 100
+  #   strict sleep (1s only):   22 iterations x 1s    = ~22s, heartbeat every 5
+  if sleep 0.05 2>/dev/null; then
+    poll_max=440
+    progress_every=100                          # 100 x 50ms = ~5s
+    poll_sleep() { sleep 0.05 2>/dev/null || sleep 1; }
+  else
+    poll_max=22
+    progress_every=5                            # 5 x 1s = ~5s
+    poll_sleep() { sleep 1; }
+  fi
+
   i=0
-  while [ "$i" -lt 200 ]; do
+  while [ "$i" -lt "$poll_max" ]; do
     if [ -e "$READY" ] && daemon_live; then
       break
     fi
-    sleep 0.05 2>/dev/null || sleep 1
+    # Heartbeat every ~5s so the MCP log shows the boot is progressing, not
+    # hung, during a long cold compile. To STDERR only -- stdout is the JSON-RPC
+    # transport. Skipped at i=0 (nothing has elapsed yet); the readiness check
+    # above already broke out if we became ready before the first heartbeat.
+    if [ "$i" -gt 0 ] && [ "$((i % progress_every))" -eq 0 ]; then
+      log "daemon still booting (first boot compiles capsules, this can take a while)..."
+    fi
+    poll_sleep
     i=$((i + 1))
   done
 
   if ! daemon_live; then
-    log "daemon did not become ready within 10s. Check logs under $ASTRID_HOME_DIR/log."
+    # Expiry. We deliberately do NOT best-effort `exec astrid mcp serve` here and
+    # let its uplink connect ride out a late boot. VERIFIED read-only against the
+    # shipped CLI (astrid-cli `mcp serve` -> astrid-uplink `SocketClient::connect`):
+    # the serve entrypoint does a one-shot socket existence check plus a single
+    # `UnixStream::connect` plus a single handshake, with NO retry, backoff, or
+    # wait. Against a still-booting daemon the socket is either absent or refusing
+    # (the cli capsule owns the listener and has not bound it yet), so `mcp serve`
+    # would fail fast non-zero and close the transport -- no better than exiting,
+    # and it would bury the actionable guidance below. So on expiry we exit and
+    # tell the user exactly how to recover.
+    #
+    # Crucially, the detached daemon KEEPS booting after we exit -- it reparented
+    # to init and is not tied to this wrapper's lifetime -- so this is NOT "the
+    # daemon failed", it is "the daemon isn't ready YET". Say that plainly.
+    log "the Astrid daemon is still starting in the background -- a cold first"
+    log "boot compiles capsules and can take a while. It was not ready within the"
+    log "~22s budget (kept under Claude Code's MCP connect deadline), so this"
+    log "connection attempt is being closed. The daemon itself is NOT broken and"
+    log "is very likely to finish booting momentarily."
+    log ""
+    log "To connect: wait ~30 seconds, then in Claude Code run /mcp and reconnect"
+    log "the 'astrid' server -- a warm daemon attaches instantly."
+    log "If it still fails after that, check the logs under $ASTRID_HOME_DIR/log."
     exit 1
   fi
 fi
