@@ -89,6 +89,7 @@ mod broker;
 mod cache;
 mod discovery;
 mod execute;
+mod grant_decision;
 mod hook_gate;
 mod policy;
 

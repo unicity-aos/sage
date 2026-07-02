@@ -60,7 +60,7 @@ use astrid_sdk::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{discovery, execute};
+use crate::{approval, discovery, execute, grant_decision};
 
 /// Egress topic prefix. The reply lands on `<prefix><req_id>`; with a
 /// single-segment `req_id` that is exactly 4 segments, which the
@@ -454,65 +454,100 @@ pub(crate) fn handle_mcp_call(payload: Value) -> Result<(), SysError> {
             })
         }
         execute::DispatchOutcome::GrantRequired(grant) => {
-            // The kernel access gate refused the call because `principal` has
-            // not granted the target capsule, and DROPPED the original
-            // `tool.call` (nothing is parked — grant-on-use mirrors INGRESS:
-            // gate → consent → re-send, NOT approval's park → resume). Surface
-            // a `grant_required` flag so the shim can elicit Grant/Deny and,
-            // on Grant, drive `astrid.v1.request.mcp.grant.respond` then
-            // RE-SEND this call.
-            //
-            // Dedup: if a grant prompt is already pending for this
-            // `(principal, capsule)` pair, reply a benign terminal result
-            // instead of a fresh elicit, so a flurry of ungranted calls for the
-            // same capsule does not spawn a stack of duplicate prompts. The
-            // marker is non-consumingly peeked here (it must survive to keep
-            // deduping every duplicate) and consumed only on the respond
-            // ([`crate::approval::handle_mcp_grant_respond`]).
-            if execute::grant_pending(&principal, &grant.capsule_id) {
-                log::info(format!(
-                    "sage-mcp: broker response method=tool.call req_id={} tool={} \
-                     outcome=grant_pending_dedup capsule={} elapsed_ms={}",
-                    req.req_id,
-                    req.name,
-                    grant.capsule_id,
-                    discovery::wall_ms().saturating_sub(started)
-                ));
-                json!({
-                    "kind": "tool.call",
-                    "req_id": req.req_id,
-                    "content": mcp_content(Value::String(
-                        "sage-mcp: a capsule-access grant prompt is already pending for this capsule"
-                            .into(),
-                    )),
-                    "isError": false,
-                })
-            } else {
-                // First prompt for this pair — record it pending, then surface
-                // the flag. `mark` is best-effort: a lost marker only risks a
-                // duplicate prompt, never a spurious grant.
-                execute::mark_grant_pending(&principal, &grant.capsule_id);
-                log::info(format!(
-                    "sage-mcp: broker response method=tool.call req_id={} tool={} \
-                     outcome=grant_required capsule={} elapsed_ms={}",
-                    req.req_id,
-                    req.name,
-                    grant.capsule_id,
-                    discovery::wall_ms().saturating_sub(started)
-                ));
-                json!({
-                    "kind": "tool.call",
-                    "req_id": req.req_id,
-                    // No tool result — the kernel dropped the call at the access
-                    // gate. The shim MUST elicit Grant/Deny and respond on
-                    // `astrid.v1.request.mcp.grant.respond`, then re-send on
-                    // Grant. `content` empty, `isError` false: a prompt-needed
-                    // state, not a failure.
-                    "content": mcp_content(Value::String(String::new())),
-                    "isError": false,
-                    "grant_required": grant.to_reply_flag(&req.name, &req.req_id),
-                })
-            }
+            // The kernel access gate refused the call and DROPPED it (grant-on-use
+            // mirrors INGRESS: gate → consent → re-send). What happens next is
+            // driven by the DURABLE recorded decision for this capsule
+            // ([`crate::grant_decision`]), so a consent the user already gave
+            // converges WITHOUT re-prompting even when the awaiter that raised
+            // THIS signal has expired fail-closed.
+            let outcome;
+            let reply = match grant_decision::grant_action(grant_decision::recorded_grant_decision(
+                &grant.capsule_id,
+            )) {
+                grant_decision::GrantAction::AutoApprove => {
+                    // Answer the fresh, live awaiter for THIS signal (raised ms
+                    // ago) without eliciting — the grant persists and the re-sent
+                    // call converges. An unroutable request_id can't be published,
+                    // so return an error, not a retry-hint that would spin.
+                    if approval::publish_grant_auto_decision(&grant.request_id, true) {
+                        let _ = ipc::publish_json(
+                            "sage.v1.audit.grant_auto_approved",
+                            &json!({ "capsule": grant.capsule_id }),
+                        );
+                        outcome = "grant_auto_approved";
+                        grant_decision::grant_auto_approve_reply(&req.req_id, &grant.capsule_id)
+                    } else {
+                        outcome = "grant_auto_approve_unroutable";
+                        grant_decision::grant_unroutable_reply(&req.req_id, &grant.capsule_id)
+                    }
+                }
+                grant_decision::GrantAction::AutoDeny => {
+                    // The user denied this capsule: retire the awaiter with a deny
+                    // (clean, vs. a 60 s fail-closed timeout), suppress
+                    // re-prompting, and return the operator escape hatch. Unlike
+                    // AutoApprove, an unroutable request_id changes only the
+                    // TELEMETRY, not the reply: no deny was published, but the
+                    // unretired awaiter fail-closes to denied on its own, so the
+                    // user-facing deny stands either way and there is no
+                    // retry-loop hazard. The audit event is emitted only for a
+                    // deny actually published — an unpublished one must not be
+                    // reported as published.
+                    if approval::publish_grant_auto_decision(&grant.request_id, false) {
+                        let _ = ipc::publish_json(
+                            "sage.v1.audit.grant_auto_denied",
+                            &json!({ "capsule": grant.capsule_id }),
+                        );
+                        outcome = "grant_auto_denied";
+                    } else {
+                        outcome = "grant_auto_deny_unroutable";
+                    }
+                    grant_decision::grant_auto_deny_reply(
+                        &req.req_id,
+                        &grant.capsule_id,
+                        &principal,
+                    )
+                }
+                grant_decision::GrantAction::Prompt => {
+                    // No durable decision yet. Dedup: if a grant prompt is already
+                    // pending for this `(principal, capsule)` pair, reply a benign,
+                    // actionable terminal result instead of a fresh elicit, so a
+                    // flurry of ungranted calls for the same capsule does not stack
+                    // duplicate prompts. The marker is non-consumingly peeked here
+                    // (it must survive to keep deduping) and consumed only on the
+                    // respond ([`crate::approval::handle_mcp_grant_respond`]).
+                    if execute::grant_pending(&principal, &grant.capsule_id) {
+                        outcome = "grant_pending_dedup";
+                        grant_decision::grant_dedup_reply(&req.req_id)
+                    } else {
+                        // First prompt for this pair — record it pending, then
+                        // surface the flag. `mark` is best-effort: a lost marker
+                        // only risks a duplicate prompt, never a spurious grant.
+                        execute::mark_grant_pending(&principal, &grant.capsule_id);
+                        outcome = "grant_required";
+                        json!({
+                            "kind": "tool.call",
+                            "req_id": req.req_id,
+                            // No tool result — the kernel dropped the call at the
+                            // access gate. The shim MUST elicit Grant/Deny and
+                            // respond on `astrid.v1.request.mcp.grant.respond`, then
+                            // re-send on Grant. `content` empty, `isError` false: a
+                            // prompt-needed state, not a failure.
+                            "content": mcp_content(Value::String(String::new())),
+                            "isError": false,
+                            "grant_required": grant.to_reply_flag(&req.name, &req.req_id),
+                        })
+                    }
+                }
+            };
+            log::info(format!(
+                "sage-mcp: broker response method=tool.call req_id={} tool={} outcome={outcome} \
+                 capsule={} elapsed_ms={}",
+                req.req_id,
+                req.name,
+                grant.capsule_id,
+                discovery::wall_ms().saturating_sub(started)
+            ));
+            reply
         }
         execute::DispatchOutcome::Failed(message) => {
             // A received request that could NOT be dispatched / drained (no
