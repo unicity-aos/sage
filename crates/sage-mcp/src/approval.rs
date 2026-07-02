@@ -721,6 +721,24 @@ pub(crate) fn handle_mcp_grant_respond(payload: Value) -> Result<(), SysError> {
     let decision = normalize_decision(&req.decision);
     let granted = is_approve_verb(decision);
 
+    // Record the user's DURABLE decision BEFORE forwarding it to the kernel, so
+    // it survives even if the kernel awaiter that raised this grant has already
+    // expired fail-closed (its 60 s window vs. a slow or re-asked human answer):
+    // the next call for this capsule then converges from the record without
+    // re-prompting (see [`crate::grant_decision`] and the broker's auto-respond
+    // path). Recorded on BOTH approve and deny. This runs only AFTER the
+    // confused-deputy gate above has passed, so a security-refusal deny (no
+    // caller context / untrusted ingress, handled earlier) deliberately records
+    // NOTHING — it is not the user's decision.
+    crate::grant_decision::record_grant_decision(
+        &req.capsule_id,
+        if granted {
+            crate::grant_decision::GrantDecision::Approve
+        } else {
+            crate::grant_decision::GrantDecision::Deny
+        },
+    );
+
     // Publish the decision on the per-request response topic. The kernel grant
     // handler consumes this `approval_response` verbatim and, on an approve,
     // persists the capsule grant. NO result drain follows — the call was
@@ -967,6 +985,35 @@ fn publish_decision(topic: &str, request_id: &str, decision: &str, reason: Optio
             "sage-mcp: failed to publish approval decision {topic}: {e}"
         ));
     }
+}
+
+/// Publish an auto-decision for an observed grant-gate miss WITHOUT eliciting —
+/// the broker's realization of a DURABLE recorded decision
+/// ([`crate::grant_decision::recorded_grant_decision`]). Maps the choice onto the
+/// SAME `astrid.v1.approval.response.<request_id>` envelope a human
+/// `grant.respond` would produce, so the kernel grant handler consumes it
+/// verbatim: an approve persists the grant against the (fresh, live) awaiter that
+/// raised this signal, a deny retires that awaiter cleanly instead of letting it
+/// fail-closed at 60 s. NO result drain — grant-on-use dropped the original call;
+/// the caller re-sends. Returns whether the `request_id` was routable (an
+/// unroutable id publishes nothing and the kernel awaiter times out on its own).
+///
+/// SECURITY: this only ever answers a KERNEL-CORRELATED `GrantRequired` whose
+/// `request_id` the kernel access gate minted. The broker never grants anything
+/// itself — it replays a decision the user already recorded onto the kernel's own
+/// response topic; the kernel remains the sole grantor, and the
+/// response-never-carries-a-target invariant is untouched.
+pub(crate) fn publish_grant_auto_decision(request_id: &str, approve: bool) -> bool {
+    let Some(topic) = response_topic(request_id) else {
+        log::warn(format!(
+            "sage-mcp: broker grant auto-decision: unroutable request_id '{request_id}'; \
+             not publishing (kernel awaiter will time out on its own)"
+        ));
+        return false;
+    };
+    let decision = if approve { APPROVE } else { DENY };
+    publish_decision(&topic, request_id, decision, None);
+    true
 }
 
 /// Build the single-segment decision topic for `request_id`, or `None` if
