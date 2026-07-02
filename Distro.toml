@@ -2,14 +2,18 @@
 #
 # Install with `astrid init --distro sage` (a bare name resolves to
 # raw.githubusercontent.com/unicity-astrid/sage/main/Distro.toml — this file at
-# the repo root). The Claude Code plugin's `astrid-up` calls this on first
-# setup so the governed-Claude capsule set is present before the daemon boots,
-# closing the cold-start "capsules not installed" gap.
+# the repo root). Provisioning is PER PRINCIPAL and human-consented: the plugin
+# does NOT auto-provision. The SessionStart doctor detects that the session's
+# principal has no sage-mcp broker and OFFERS `astrid init --distro sage
+# --principal <p>`; the user agrees; init installs this capsule set under that
+# principal. bin/astrid-up never runs init (no TTY, and its stdout is the
+# JSON-RPC transport). Per-principal provisioning (`astrid init --principal`)
+# landed in astrid 0.9.0 — hence the astrid-version floor below.
 #
 # DESIGN NOTES
 #  * Unattended by construction: NO `group`s and NO `{{ var }}` templates, so
 #    neither `astrid init` stdin prompt (capsule multi-select / variable
-#    collection) fires. The plugin installs it with zero operator input.
+#    collection) fires. init installs it with zero operator input.
 #  * Env propagation: the [capsule.env] tables set NON-secret config verbatim.
 #    At `astrid init` these are written to
 #    ~/.astrid/home/<principal>/.config/env/<capsule>.env.json (0600); the
@@ -18,17 +22,10 @@
 #    keys (those read from the SecretStore, which init never writes), so
 #    `api_key` is deliberately absent: subscription mode leaves it blank, API
 #    mode provisions it out-of-band via `astrid secret set`.
-#
-# KNOWN GAPS (core-side — this manifest is valid today but not yet installable
-# end-to-end; tracked separately):
-#  1. SOURCE DISAMBIGUATION — the three sage capsules share ONE repo
-#     (@unicity-astrid/sage). The installer currently fetches "the first
-#     .capsule asset" from a repo's latest release and cannot tell them
-#     apart. Needs a core change to match the release asset by capsule
-#     `name` (preferred — keeps the monorepo) or per-capsule repos.
-#  2. RELEASE ASSETS — no prebuilt `.capsule` release assets exist yet, so
-#     install falls back to clone+build (needs the wasm toolchain). A release
-#     pipeline producing `.capsule` assets is the blessed, no-toolchain path.
+#  * Install path: prebuilt `.capsule` release assets are the blessed,
+#    no-toolchain path — every capsule repo below publishes componentized
+#    `.capsule` assets, and the installer disambiguates a monorepo's multiple
+#    assets by capsule-name hint (release-asset and clone+build paths alike).
 
 schema-version = 1
 
@@ -36,19 +33,19 @@ schema-version = 1
 id = "sage"
 name = "Sage"
 pretty-name = "Sage (Claude on Astrid)"
-version = "0.1.0"            # bump to force re-provision (is_lock_fresh keys on id + version)
+version = "0.2.0"            # bump to force re-provision (is_lock_fresh keys on id + version)
 description = "Claude Code, governed by Astrid — capsule tool broker, native-tool policy gate, and per-principal provisioning."
 maintainers = ["Joshua J. Bouw <dev@joshuajbouw.com>"]
 repository = "https://github.com/unicity-astrid/sage"
 license = "MIT OR Apache-2.0"
-astrid-version = ">=0.8.0"  # floor for the host surface sage needs (process tier, elicitation broker)
+astrid-version = ">=0.9.0"  # per-principal provisioning (`astrid init --principal`) landed in 0.9.0
 
 # --- The uplink. Validation requires at least one capsule with role = "uplink";
 #     capsule-cli owns the Unix socket + handshake, so it is the frontend. ---
 [[capsule]]
 name = "astrid-capsule-cli"
 source = "@unicity-astrid/capsule-cli"
-version = "0.1.0"
+version = "0.2.0"
 role = "uplink"
 
 # --- The governed-Claude-Code stack (all live in @unicity-astrid/sage). ---
@@ -88,6 +85,30 @@ name = "astrid-capsule-forge"
 source = "@unicity-astrid/capsule-forge"
 version = "0.1.0"
 
+# --- Tool-provider capsules: the `mcp__sage__*` broker tool surface ------------
+# Plain [[capsule]] entries, NO `group` — a group triggers the interactive
+# multi-select and breaks the distro's zero-input install contract. These are
+# the governed tool set the doctor's provisioning offer promises.
+[[capsule]]
+name = "astrid-capsule-fs"
+source = "@unicity-astrid/capsule-fs"
+version = "0.1.0"
+
+[[capsule]]
+name = "astrid-capsule-http"
+source = "@unicity-astrid/capsule-http"
+version = "0.1.1"
+
+[[capsule]]
+name = "astrid-capsule-system"
+source = "@unicity-astrid/capsule-system"
+version = "0.1.0"
+
+[[capsule]]
+name = "astrid-capsule-skills"
+source = "@unicity-astrid/capsule-skills"
+version = "0.2.0"
+
 # NOTE: the sibling `sage-completion` capsule (Anthropic-API LLM provider —
 # "Claude as a model" for Astrid's own per-turn completions) is deliberately
 # NOT bundled here. It needs an Anthropic API key and serves the API path, not
@@ -96,8 +117,11 @@ version = "0.1.0"
 # can provision a provider key.
 
 # --- Tool surface ---
-# This base distro governs Claude's NATIVE tools (Read/Write/Bash) through the
-# sage-mcp PreToolUse gate; it does NOT bundle Astrid tool-provider capsules
-# (fs / http / shell / ...). To expose the `mcp__sage__*` broker tool surface
-# (the agent-neutral MCP backplane), add those capsules as further [[capsule]]
-# entries — optionally under a `group` for install-time multi-select.
+# This distro governs Claude's NATIVE tools (Read/Write/Bash) through the
+# sage-mcp PreToolUse gate AND ships the `mcp__sage__*` broker tool surface by
+# default: the fs / http / system / skills capsules above are provisioned
+# alongside the broker so a freshly-provisioned principal has a working tool set
+# with no extra steps. `astrid-capsule-shell` is deliberately EXCLUDED — its
+# current build is rejected by the loader ("Unsupported entry point"); re-add it
+# here once that is fixed. The sibling `sage-completion` capsule stays out for
+# the reasons noted above (API-key provider, wrong posture for this distro).
