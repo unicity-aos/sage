@@ -484,13 +484,23 @@ pub(crate) fn handle_mcp_call(payload: Value) -> Result<(), SysError> {
                 grant_decision::GrantAction::AutoDeny => {
                     // The user denied this capsule: retire the awaiter with a deny
                     // (clean, vs. a 60 s fail-closed timeout), suppress
-                    // re-prompting, and return the operator escape hatch.
-                    approval::publish_grant_auto_decision(&grant.request_id, false);
-                    let _ = ipc::publish_json(
-                        "sage.v1.audit.grant_auto_denied",
-                        &json!({ "capsule": grant.capsule_id }),
-                    );
-                    outcome = "grant_auto_denied";
+                    // re-prompting, and return the operator escape hatch. Unlike
+                    // AutoApprove, an unroutable request_id changes only the
+                    // TELEMETRY, not the reply: no deny was published, but the
+                    // unretired awaiter fail-closes to denied on its own, so the
+                    // user-facing deny stands either way and there is no
+                    // retry-loop hazard. The audit event is emitted only for a
+                    // deny actually published — an unpublished one must not be
+                    // reported as published.
+                    if approval::publish_grant_auto_decision(&grant.request_id, false) {
+                        let _ = ipc::publish_json(
+                            "sage.v1.audit.grant_auto_denied",
+                            &json!({ "capsule": grant.capsule_id }),
+                        );
+                        outcome = "grant_auto_denied";
+                    } else {
+                        outcome = "grant_auto_deny_unroutable";
+                    }
                     grant_decision::grant_auto_deny_reply(
                         &req.req_id,
                         &grant.capsule_id,

@@ -175,16 +175,38 @@ pub(crate) fn grant_action(decision: Option<GrantDecision>) -> GrantAction {
 ///
 /// The improved text replaces the old opaque "a capsule-access grant prompt is
 /// already pending for this capsule": it now tells the user exactly what to do,
-/// and that a lost prompt is re-asked after the pending TTL.
+/// and that a lost prompt is re-asked after the pending TTL. The wait hint is
+/// DERIVED from [`crate::execute::GRANT_PENDING_TTL_MS`] (never hard-coded) so
+/// the guidance cannot drift if the TTL is retuned.
 pub(crate) fn grant_dedup_reply(req_id: &str) -> Value {
     grant_reply(
         req_id,
-        "sage-mcp: a consent prompt for this capsule is open in your client. Answer \
-         it and retry; if it never appeared, retry after ~2 minutes and it will be \
-         re-asked."
-            .to_string(),
+        format!(
+            "sage-mcp: a consent prompt for this capsule is open in your client. Answer \
+             it and retry; if it never appeared, retry after {} and it will be re-asked.",
+            ttl_hint(crate::execute::GRANT_PENDING_TTL_MS)
+        ),
         false,
     )
+}
+
+/// Render a TTL in milliseconds as the human wait hint the dedup reply carries:
+/// whole minutes when the TTL divides evenly into them, else whole seconds
+/// (rounded UP, so the hint never advises retrying before the marker can have
+/// expired). Pure, so the formatting is unit-testable and the reply text stays
+/// pinned to the real constant.
+fn ttl_hint(ttl_ms: u64) -> String {
+    const MS_PER_MINUTE: u64 = 60_000;
+    if ttl_ms > 0 && ttl_ms.is_multiple_of(MS_PER_MINUTE) {
+        let minutes = ttl_ms / MS_PER_MINUTE;
+        if minutes == 1 {
+            "~1 minute".to_string()
+        } else {
+            format!("~{minutes} minutes")
+        }
+    } else {
+        format!("~{} seconds", ttl_ms.div_ceil(1_000))
+    }
 }
 
 /// Terminal reply after a DURABLE recorded APPROVE auto-answered the kernel grant
@@ -376,6 +398,33 @@ mod tests {
             !text.contains("already pending"),
             "must not keep the old opaque text: {text:?}"
         );
+    }
+
+    #[test]
+    fn grant_dedup_reply_wait_hint_derives_from_pending_ttl() {
+        // The wait hint must be DERIVED from the real TTL constant, never a
+        // re-hard-coded literal: this asserts the derived rendering of
+        // GRANT_PENDING_TTL_MS appears, so it fails if someone changes the
+        // constant while the reply text stays behind (or inlines a literal).
+        let expected = ttl_hint(crate::execute::GRANT_PENDING_TTL_MS);
+        let text = reply_text(&grant_dedup_reply("req-d"));
+        assert!(
+            text.contains(&format!("retry after {expected} ")),
+            "hint {expected:?} missing from {text:?}"
+        );
+    }
+
+    #[test]
+    fn ttl_hint_renders_minutes_or_ceil_seconds() {
+        // Whole minutes when the TTL divides evenly (the current 120s TTL reads
+        // "~2 minutes"), singular at exactly one minute, else whole seconds
+        // rounded UP so the hint never advises retrying before the marker can
+        // have expired. Zero degrades to seconds, not "0 minutes".
+        assert_eq!(ttl_hint(120_000), "~2 minutes");
+        assert_eq!(ttl_hint(60_000), "~1 minute");
+        assert_eq!(ttl_hint(90_000), "~90 seconds");
+        assert_eq!(ttl_hint(90_500), "~91 seconds");
+        assert_eq!(ttl_hint(0), "~0 seconds");
     }
 
     #[test]
