@@ -110,6 +110,12 @@ name = "astrid-capsule-skills"
 source = "@unicity-astrid/capsule-skills"
 version = "0.2.0"
 
+# Governed shell execution — exec through the capability/consent/audit plane.
+[[capsule]]
+name = "astrid-capsule-shell"
+source = "@unicity-astrid/capsule-shell"
+version = "0.2.0"
+
 # NOTE: the sibling `sage-completion` capsule (Anthropic-API LLM provider —
 # "Claude as a model" for Astrid's own per-turn completions) is deliberately
 # NOT bundled here. It needs an Anthropic API key and serves the API path, not

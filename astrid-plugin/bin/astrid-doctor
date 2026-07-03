@@ -146,7 +146,7 @@ if [ ! -d "$BROKER_DIR" ]; then
   #    calls stall on one consent round-trip per capsule.
   #
   # SYNC: the --add-capsule list mirrors the [capsules] set in Distro.toml.
-  PREGRANT="astrid agent modify $PRINCIPAL --add-capsule sage --add-capsule sage-mcp --add-capsule sage-install --add-capsule astrid-capsule-cli --add-capsule astrid-capsule-forge --add-capsule astrid-capsule-fs --add-capsule astrid-capsule-http --add-capsule astrid-capsule-skills --add-capsule astrid-capsule-system"
+  PREGRANT="astrid agent modify $PRINCIPAL --add-capsule sage --add-capsule sage-mcp --add-capsule sage-install --add-capsule astrid-capsule-cli --add-capsule astrid-capsule-forge --add-capsule astrid-capsule-fs --add-capsule astrid-capsule-http --add-capsule astrid-capsule-shell --add-capsule astrid-capsule-skills --add-capsule astrid-capsule-system"
   if astrid_version_ge_090 "$VER_RAW"; then
     emit "Astrid agent — principal '$PRINCIPAL'.
 
