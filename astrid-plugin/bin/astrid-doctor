@@ -25,6 +25,14 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# Update-nudge state, consumed by emit(): NUDGE_MSG is a user-visible
+# systemMessage; NUDGE_CTX is an additionalContext appendix telling the model
+# how to perform the update. Both stay empty unless check_updates (below) finds
+# something stale, so when nothing is pending emit()'s output is byte-for-byte
+# what it always was.
+NUDGE_MSG=""
+NUDGE_CTX=""
+
 # Drain stdin in hook mode (Claude Code pipes the SessionStart JSON in); we
 # don't need its fields, but leaving the pipe unread can wedge the caller.
 if [ "$MODE" = "hook" ]; then
@@ -35,23 +43,56 @@ fi
 ASTRID="$(command -v astrid 2>/dev/null || true)"
 [ -n "$ASTRID" ] || ASTRID="$HOME/.astrid/bin/astrid"
 
+# JSON-escape a string for embedding inside a "..." literal: backslash, double
+# quote, and embedded newlines (as \n). Sufficient for the text we author here
+# (ASCII plus a leading 🔔, a valid UTF-8 JSON string).
+json_escape() {
+  printf '%s' "$1" \
+    | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' \
+    | awk 'NR>1{printf "\\n"} {printf "%s", $0}'
+}
+
 emit() {
-  # emit REPORT in the selected mode. In hook mode, wrap as additionalContext.
+  # Emit REPORT in the selected mode. In hook mode we produce the SessionStart
+  # hook output object: additionalContext feeds the model (as it always has),
+  # and — only when the update check flagged something stale — a top-level
+  # systemMessage surfaces a nudge to the USER while an appendix is added to
+  # additionalContext telling the model how to run the update. With nothing
+  # stale (the common case) the emitted object is byte-for-byte what it was.
   _report="$1"
-  if [ "$MODE" = "hook" ]; then
-    if command -v jq >/dev/null 2>&1; then
-      jq -n --arg ctx "$_report" \
-        '{hookSpecificOutput:{hookEventName:"SessionStart",additionalContext:$ctx}}'
+  if [ "$MODE" != "hook" ]; then
+    printf '%s\n' "$_report"
+    return 0
+  fi
+
+  # additionalContext payload: the report, plus the update playbook appendix
+  # when one exists. Identical to the report when nothing is stale.
+  if [ -n "${NUDGE_CTX:-}" ]; then
+    _ctx="$_report
+
+$NUDGE_CTX"
+  else
+    _ctx="$_report"
+  fi
+
+  if command -v jq >/dev/null 2>&1; then
+    if [ -n "${NUDGE_MSG:-}" ]; then
+      jq -n --arg ctx "$_ctx" --arg msg "$NUDGE_MSG" \
+        '{systemMessage:$msg,hookSpecificOutput:{hookEventName:"SessionStart",additionalContext:$ctx}}'
     else
-      # jq-free fallback: escape backslash, quote, and newlines for a JSON
-      # string. Report content is ASCII we author, so this is sufficient.
-      _esc=$(printf '%s' "$_report" \
-        | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' \
-        | awk 'NR>1{printf "\\n"} {printf "%s", $0}')
-      printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' "$_esc"
+      jq -n --arg ctx "$_ctx" \
+        '{hookSpecificOutput:{hookEventName:"SessionStart",additionalContext:$ctx}}'
     fi
   else
-    printf '%s\n' "$_report"
+    # jq-free fallback: hand-roll the JSON with the same escaping the report
+    # channel has always used, extended to the systemMessage when present.
+    _ctx_esc=$(json_escape "$_ctx")
+    if [ -n "${NUDGE_MSG:-}" ]; then
+      _msg_esc=$(json_escape "$NUDGE_MSG")
+      printf '{"systemMessage":"%s","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' "$_msg_esc" "$_ctx_esc"
+    else
+      printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' "$_ctx_esc"
+    fi
   fi
 }
 
@@ -73,6 +114,136 @@ astrid_version_ge_090() {
   [ "$_maj" -gt 0 ] && return 0
   [ "$_maj" -eq 0 ] && [ "$_min" -ge 9 ] && return 0
   return 1
+}
+
+# Run "$@" with stdout captured to file $1, killed after $2 seconds. Prefers a
+# real timeout(1) (Linux, macOS+coreutils); falls back to a POSIX
+# background/poll/kill loop where it is absent (stock macOS). REQUIRED because
+# `astrid update --check` builds a 30s HTTP client internally — well over the
+# SessionStart hook budget. Always invoke guarded (`|| true`): a timeout kill
+# returns non-zero and must not trip `set -e`.
+run_bounded() {
+  _rb_out="$1"; _rb_limit="$2"; shift 2
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$_rb_limit" "$@" >"$_rb_out" 2>/dev/null
+    return $?
+  fi
+  "$@" >"$_rb_out" 2>/dev/null &
+  _rb_pid=$!
+  _rb_i=0
+  while [ "$_rb_i" -lt "$_rb_limit" ]; do
+    kill -0 "$_rb_pid" 2>/dev/null || { wait "$_rb_pid" 2>/dev/null; return $?; }
+    sleep 1
+    _rb_i=$((_rb_i + 1))
+  done
+  kill "$_rb_pid" 2>/dev/null || true
+  wait "$_rb_pid" 2>/dev/null || true
+  return 124
+}
+
+# Return 0 iff dotted-numeric version $1 is strictly greater than $2. Compares
+# field by field; missing trailing fields count as 0 (so 0.2.1 > 0.2). Any
+# pre-release/build suffix is dropped to the leading numeric core.
+version_gt() {
+  _vg_a="$(printf '%s' "${1:-}" | grep -oE '[0-9]+(\.[0-9]+)*' | head -n1)"
+  _vg_b="$(printf '%s' "${2:-}" | grep -oE '[0-9]+(\.[0-9]+)*' | head -n1)"
+  [ -n "$_vg_a" ] || return 1
+  [ -n "$_vg_b" ] || return 1
+  while [ -n "$_vg_a" ] || [ -n "$_vg_b" ]; do
+    _vg_af="${_vg_a%%.*}"; _vg_bf="${_vg_b%%.*}"
+    case "$_vg_af" in ''|*[!0-9]*) _vg_af=0 ;; esac
+    case "$_vg_bf" in ''|*[!0-9]*) _vg_bf=0 ;; esac
+    [ "$_vg_af" -gt "$_vg_bf" ] && return 0
+    [ "$_vg_af" -lt "$_vg_bf" ] && return 1
+    case "$_vg_a" in *.*) _vg_a="${_vg_a#*.}" ;; *) _vg_a="" ;; esac
+    case "$_vg_b" in *.*) _vg_b="${_vg_b#*.}" ;; *) _vg_b="" ;; esac
+  done
+  return 1
+}
+
+# Best-effort SessionStart staleness check. Runs at MOST once per 24h (mtime of
+# a stamp file) and NEVER delays or breaks session start: every subprocess and
+# network call is timeout-bounded and every failure path continues silently.
+# Sets the globals consumed by emit() — NUDGE_MSG (user-facing) and NUDGE_CTX
+# (model-facing playbook) — leaving both empty unless something is stale.
+check_updates() {
+  # systemMessage only renders at SessionStart, so only bother in hook mode.
+  [ "$MODE" = "hook" ] || return 0
+
+  _cu_home="${ASTRID_HOME:-$HOME/.astrid}"
+  _cu_stamp="$_cu_home/var/doctor-update-check"
+
+  # Rate limit: if the stamp exists and is younger than 24h, skip silently.
+  if [ -e "$_cu_stamp" ] && [ -n "$(find "$_cu_stamp" -mmin -1440 2>/dev/null || true)" ]; then
+    return 0
+  fi
+  # Touch the stamp NOW — before the checks — so a failing check backs off for
+  # 24h instead of retrying (and re-paying the network cost) every session.
+  mkdir -p "$_cu_home/var" 2>/dev/null || true
+  touch "$_cu_stamp" 2>/dev/null || true
+
+  _cu_tmp="$(mktemp 2>/dev/null || printf '%s' "$_cu_home/var/.doctor-update-check.tmp")"
+
+  # --- Astrid runtime staleness -------------------------------------------
+  # `astrid update --check` prints "Update available: vCUR → vNEW. ..." to
+  # stdout ONLY when a newer self-managed release exists. (A Homebrew install
+  # prints a brew-upgrade note instead, so no astrid nudge fires there — brew
+  # users upgrade via `brew upgrade`.) Parse that line for the two versions.
+  _astrid_new=""; _astrid_cur=""
+  : > "$_cu_tmp" 2>/dev/null || true
+  run_bounded "$_cu_tmp" 5 "$ASTRID" update --check || true
+  if grep -q 'Update available' "$_cu_tmp" 2>/dev/null; then
+    _cu_line="$(grep 'Update available' "$_cu_tmp" 2>/dev/null | head -n1)"
+    _astrid_cur="$(printf '%s' "$_cu_line" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"
+    _astrid_new="$(printf '%s' "$_cu_line" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | tail -n1)"
+  fi
+
+  # --- Plugin staleness ----------------------------------------------------
+  # Compare our own plugin.json version against the latest sage release tag.
+  # Offline / rate-limited / no-releases-yet all fail silently (curl -f + short
+  # --max-time). The plugin.json sits one level up from this bin/ dir.
+  _plugin_new=""; _plugin_cur=""
+  _cu_pjson="$(dirname "$0")/../.claude-plugin/plugin.json"
+  if [ -f "$_cu_pjson" ] && command -v curl >/dev/null 2>&1; then
+    _plugin_cur="$(grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]+"' "$_cu_pjson" 2>/dev/null \
+      | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
+    _cu_rel="$(curl -fsL --max-time 5 \
+      https://api.github.com/repos/unicity-astrid/sage/releases/latest 2>/dev/null || true)"
+    _cu_tag="$(printf '%s' "$_cu_rel" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' \
+      | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
+    if [ -n "$_plugin_cur" ] && [ -n "$_cu_tag" ] && version_gt "$_cu_tag" "$_plugin_cur"; then
+      _plugin_new="$_cu_tag"
+    fi
+  fi
+
+  [ -n "${_cu_tmp:-}" ] && rm -f "$_cu_tmp" 2>/dev/null || true
+
+  # --- Compose the user-facing nudge --------------------------------------
+  if [ -n "$_astrid_new" ] && [ -n "$_plugin_new" ]; then
+    NUDGE_MSG="🔔 Updates available: Astrid v$_astrid_new (you have v$_astrid_cur) and the Astrid plugin $_plugin_new (you have $_plugin_cur) — just ask me to update and I'll handle the rest."
+  elif [ -n "$_astrid_new" ]; then
+    NUDGE_MSG="🔔 Astrid v$_astrid_new is available (you have v$_astrid_cur) — just ask me to update Astrid and I'll handle the rest."
+  elif [ -n "$_plugin_new" ]; then
+    NUDGE_MSG="🔔 The Astrid plugin $_plugin_new is available (you have $_plugin_cur) — just ask me to update it and I'll take care of it."
+  fi
+
+  # --- Model-facing playbook (only the steps that apply) ------------------
+  if [ -n "$NUDGE_MSG" ]; then
+    _cu_ctx="UPDATE AVAILABLE — when the user asks you to update, run only the applicable steps below, in order, and report the result. Do not run them without the user's go-ahead."
+    if [ -n "$_astrid_new" ]; then
+      _cu_ctx="$_cu_ctx
+  - Update the Astrid runtime:  astrid update -y
+    (On a Homebrew install that command defers to Homebrew — tell the user to run: brew upgrade astrid.)
+  - Then re-provision this principal's capsules against the new runtime:
+    astrid init --distro sage -y && astrid init --distro sage --principal $PRINCIPAL -y"
+    fi
+    if [ -n "$_plugin_new" ]; then
+      _cu_ctx="$_cu_ctx
+  - Update this plugin:  claude plugin update astrid@astrid
+    (The user must restart Claude Code for the new plugin version to load.)"
+    fi
+    NUDGE_CTX="$_cu_ctx"
+  fi
 }
 
 # astrid not installed — actionable, non-fatal. Surface the plugin's installer
@@ -100,6 +271,13 @@ if [ -z "$PRINCIPAL" ] && [ -x "$ASTRID" ]; then
   PRINCIPAL="$("$ASTRID" agent current 2>/dev/null | head -n1 | tr -d '[:space:]')"
 fi
 [ -n "$PRINCIPAL" ] || PRINCIPAL="default"
+
+# Best-effort, rate-limited update nudge. Placed AFTER the not-installed guard
+# (a missing binary is covered by the installer guidance above, and must not
+# nudge) and after PRINCIPAL is known (the re-provision playbook names it). Sets
+# NUDGE_MSG / NUDGE_CTX, which every emit() below folds in; a no-op when nothing
+# is stale or the stamp is fresh.
+check_updates
 
 # --- Per-principal provisioning check (filesystem, NOT `astrid status`) --------
 # Capsules install PER PRINCIPAL under
