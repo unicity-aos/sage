@@ -616,6 +616,14 @@ fn ingress_ack(reply_topic: &str, req_id: &str, granted: bool) {
 /// APPROVE — then acks the shim on `astrid.v1.response.<req_id>` with
 /// `{ kind:"grant.respond", req_id, granted }`.
 ///
+/// An APPROVE is additionally recorded durably
+/// ([`crate::grant_decision::record_grant_decision`]) before the decision is
+/// published, so the flow converges from the record even when the kernel
+/// awaiter that prompted it has expired. A DENY is deliberately NOT recorded:
+/// the shim publishes `deny` on every non-accept path (decline, elicit
+/// error/timeout, no elicitation capability) with no provenance, so it stays
+/// ephemeral — see [`crate::grant_decision::respond_decision_to_record`].
+///
 /// ## Publish-then-ack, NO result drain (the key divergence)
 ///
 /// Unlike [`handle_mcp_approval`], this handler MUST NOT subscribe to
@@ -721,23 +729,26 @@ pub(crate) fn handle_mcp_grant_respond(payload: Value) -> Result<(), SysError> {
     let decision = normalize_decision(&req.decision);
     let granted = is_approve_verb(decision);
 
-    // Record the user's DURABLE decision BEFORE forwarding it to the kernel, so
-    // it survives even if the kernel awaiter that raised this grant has already
+    // Record a DURABLE decision BEFORE forwarding it to the kernel, so it
+    // survives even if the kernel awaiter that raised this grant has already
     // expired fail-closed (its 60 s window vs. a slow or re-asked human answer):
     // the next call for this capsule then converges from the record without
     // re-prompting (see [`crate::grant_decision`] and the broker's auto-respond
-    // path). Recorded on BOTH approve and deny. This runs only AFTER the
-    // confused-deputy gate above has passed, so a security-refusal deny (no
-    // caller context / untrusted ingress, handled earlier) deliberately records
-    // NOTHING — it is not the user's decision.
-    crate::grant_decision::record_grant_decision(
-        &req.capsule_id,
-        if granted {
-            crate::grant_decision::GrantDecision::Approve
-        } else {
-            crate::grant_decision::GrantDecision::Deny
-        },
-    );
+    // path). APPROVE-ONLY: the shim publishes `deny` on every non-accept path —
+    // user decline, elicit error, elicit timeout, or a client with no
+    // elicitation support — with no provenance in the respond body to tell them
+    // apart, so durably recording a deny would make a transport glitch a
+    // permanent auto-deny the user never chose. A deny keeps its ephemeral
+    // semantics (marker consumed below, next call re-prompts: "not now", never
+    // "never") until the respond carries provenance
+    // (unicity-astrid/astrid#1114). The approve/skip choice lives in the pure
+    // [`crate::grant_decision::respond_decision_to_record`] chokepoint. This
+    // runs only AFTER the confused-deputy gate above has passed, so a
+    // security-refusal deny (no caller context / untrusted ingress, handled
+    // earlier) records nothing either way — it is not the user's decision.
+    if let Some(record) = crate::grant_decision::respond_decision_to_record(granted) {
+        crate::grant_decision::record_grant_decision(&req.capsule_id, record);
+    }
 
     // Publish the decision on the per-request response topic. The kernel grant
     // handler consumes this `approval_response` verbatim and, on an approve,

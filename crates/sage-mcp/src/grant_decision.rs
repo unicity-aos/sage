@@ -10,16 +10,35 @@
 //! with "already pending", so the flow never converges without an operator
 //! escape hatch (`astrid agent modify <principal> --add-capsule <id>`).
 //!
-//! This module makes the user's answer DURABLE. The moment a `grant.respond`
-//! arrives (approve OR deny) the broker records it here, keyed on the capsule,
-//! BEFORE forwarding the decision to the kernel. Then, wherever the broker would
-//! surface a fresh grant prompt, it consults the record first:
+//! This module makes the user's ACCEPT durable. The moment a `grant.respond`
+//! arrives with an approve verb the broker records it here, keyed on the
+//! capsule, BEFORE forwarding the decision to the kernel. Then, wherever the
+//! broker would surface a fresh grant prompt, it consults the record first: a
+//! recorded APPROVE auto-answers the NEXT `GrantRequired` for that capsule
+//! (against a fresh, live awaiter) WITHOUT re-prompting, so the flow converges
+//! even though the awaiter that originally prompted expired.
 //!
-//! * a recorded APPROVE -> the broker auto-answers the NEXT `GrantRequired` for
-//!   that capsule (against a fresh, live awaiter) WITHOUT re-prompting, so the
-//!   flow converges even though the awaiter that originally prompted expired;
-//! * a recorded DENY -> the broker suppresses re-prompting and returns an
-//!   operator-actionable message.
+//! ## Why a DENY is deliberately NOT recorded
+//!
+//! The core shim's `resolve_grant` contract is that it ALWAYS responds: it
+//! publishes `deny` not only when the user clicks Deny but on EVERY non-accept
+//! path — an elicit error, an elicit timeout, and a client that lacks the
+//! elicitation capability entirely (that unconditional respond exists to clear
+//! the broker's pending marker). The respond body carries no provenance, so the
+//! broker cannot distinguish "the user said no" from "the consent machinery
+//! failed". Durably recording such a deny would make a transport glitch — or
+//! simply using a plain MCP client without elicitation support — a PERMANENT
+//! auto-deny the user never chose, until an operator intervenes. So a deny
+//! keeps its ephemeral semantics: the pending marker is consumed and the next
+//! call re-prompts — deny means "not now", never "never". See
+//! [`respond_decision_to_record`], the recording chokepoint that encodes this.
+//!
+//! The [`GrantDecision::Deny`] variant, its parse path, and the broker's
+//! [`GrantAction::AutoDeny`] arm are kept intact as defence-in-depth: if a deny
+//! record ever exists (written manually via KV, or by a future version once the
+//! respond carries provenance — unicity-astrid/astrid#1114 — so genuine user
+//! denies CAN be recorded durably), it is honoured rather than silently
+//! ignored.
 //!
 //! Security posture: this stores only the user's own recorded answer and the
 //! broker only ever replays it onto a kernel-correlated `GrantRequired`'s
@@ -105,14 +124,36 @@ fn parse_grant_decision(value: &[u8]) -> Option<GrantDecision> {
     }
 }
 
+/// What (if anything) a `grant.respond` should durably record, given whether it
+/// carried an approve verb.
+///
+/// This is THE recording chokepoint, pure so it is unit-testable without a
+/// host: an approve records [`GrantDecision::Approve`]; a deny records NOTHING.
+/// The shim publishes `deny` on every non-accept path — user decline, elicit
+/// error, elicit timeout, or a client with no elicitation support — with no
+/// provenance to tell them apart, so recording a deny durably would turn a
+/// machinery failure into a permanent auto-deny the user never chose (see the
+/// module doc). A deny therefore stays ephemeral ("not now"): the pending
+/// marker is consumed by the respond handler and the next call re-prompts.
+pub(crate) fn respond_decision_to_record(granted: bool) -> Option<GrantDecision> {
+    if granted {
+        Some(GrantDecision::Approve)
+    } else {
+        None
+    }
+}
+
 /// Record the user's durable grant decision for `capsule_id`.
 ///
-/// Called by [`crate::approval::handle_mcp_grant_respond`] on BOTH accept and
-/// deny, BEFORE the kernel decision is published, so the record survives even
-/// when the kernel awaiter that prompted the grant has already expired
-/// fail-closed — the next call converges from the record. Best-effort: a write
-/// failure is logged, not fatal, and only costs a re-prompt on the next call
-/// (fail toward prompting). An empty `capsule_id` records nothing.
+/// Called by [`crate::approval::handle_mcp_grant_respond`] — via the
+/// [`respond_decision_to_record`] chokepoint, so in practice only ever with
+/// [`GrantDecision::Approve`] — BEFORE the kernel decision is published, so the
+/// record survives even when the kernel awaiter that prompted the grant has
+/// already expired fail-closed: the next call converges from the record.
+/// Accepts [`GrantDecision::Deny`] for the defence-in-depth read path (module
+/// doc), but no current caller passes it. Best-effort: a write failure is
+/// logged, not fatal, and only costs a re-prompt on the next call (fail toward
+/// prompting). An empty `capsule_id` records nothing.
 pub(crate) fn record_grant_decision(capsule_id: &str, decision: GrantDecision) {
     let Some(key) = grant_decision_key(capsule_id) else {
         log::warn("sage-mcp: empty capsule_id; not recording a grant decision");
@@ -334,7 +375,9 @@ mod tests {
     #[test]
     fn grant_action_maps_recorded_decision() {
         // The crux decision spine: a recorded approve auto-responds (respond, not
-        // elicit); a recorded deny suppresses the prompt; no record prompts.
+        // elicit); a recorded deny suppresses the prompt (defence-in-depth — no
+        // current respond path writes one, see respond_records_approve_only);
+        // no record prompts.
         assert_eq!(
             grant_action(Some(GrantDecision::Approve)),
             GrantAction::AutoApprove
@@ -344,6 +387,23 @@ mod tests {
             GrantAction::AutoDeny
         );
         assert_eq!(grant_action(None), GrantAction::Prompt);
+    }
+
+    #[test]
+    fn respond_records_approve_only_never_deny() {
+        // REGRESSION: the shim's resolve_grant publishes `deny` on EVERY
+        // non-accept path — user decline, elicit error, elicit timeout, or a
+        // client with no elicitation capability — and the respond body carries
+        // no provenance to tell them apart. A deny must therefore record
+        // NOTHING durable (ephemeral "not now"; the pending marker clears and
+        // the next call re-prompts), or a timed-out dialog / plain MCP client
+        // would permanently auto-deny a capsule the user never answered on.
+        // Only an approve is durably recorded.
+        assert_eq!(
+            respond_decision_to_record(true),
+            Some(GrantDecision::Approve)
+        );
+        assert_eq!(respond_decision_to_record(false), None);
     }
 
     #[test]
