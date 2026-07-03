@@ -126,6 +126,27 @@ if [ ! -d "$BROKER_DIR" ]; then
   # runs init (no TTY, and its stdout is the JSON-RPC transport).
   VER_RAW="$("$ASTRID" --version 2>/dev/null || true)"
   VER="$(printf '%s' "$VER_RAW" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1)"
+  # FRESH-MACHINE GUIDANCE, two deliberate steps beyond the bare per-principal
+  # init:
+  #
+  # 1. Provision `default` FIRST, then the session principal. The daemon
+  #    discovers its CLI uplink proxy (the capsule that owns the Unix-socket
+  #    listener) only from `default`'s registry, so a home where ONLY a
+  #    non-default principal has capsules cannot even boot the daemon — the
+  #    socket never comes up and every session dies at connect
+  #    (unicity-astrid/astrid#1116). Initing default first makes the second,
+  #    per-principal init land on a bootable runtime.
+  #
+  # 2. Pre-grant the distro's capsules to the session principal. Until core
+  #    delivers per-call-scoped grant prompts (unicity-astrid/astrid#1113) and
+  #    the shim can relay more than one grant per call
+  #    (unicity-astrid/astrid#1117), first-run tool calls converge fastest when
+  #    the operator grants the distro's capsule set up front — the user already
+  #    consented to exactly this set by running init. Without it, the first
+  #    calls stall on one consent round-trip per capsule.
+  #
+  # SYNC: the --add-capsule list mirrors the [capsules] set in Distro.toml.
+  PREGRANT="astrid agent modify $PRINCIPAL --add-capsule sage --add-capsule sage-mcp --add-capsule sage-install --add-capsule astrid-capsule-cli --add-capsule astrid-capsule-forge --add-capsule astrid-capsule-fs --add-capsule astrid-capsule-http --add-capsule astrid-capsule-skills --add-capsule astrid-capsule-system"
   if astrid_version_ge_090 "$VER_RAW"; then
     emit "Astrid agent — principal '$PRINCIPAL'.
 
@@ -133,13 +154,24 @@ Astrid tools are NOT provisioned for this principal. The sage-mcp broker (the
 MCP tool backplane) is not installed under '$PRINCIPAL', so 'tools/list' comes
 back empty and this session has no Astrid tools yet.
 
-Fix: provision the governed tool set for this principal by running
+Fix, step 1 — provision 'default' first, then this session's principal:
 
-    astrid init --distro sage --principal $PRINCIPAL
+    astrid init --distro sage -y && astrid init --distro sage --principal $PRINCIPAL -y
 
-which installs the broker plus the fs/http/system/skills tool capsules for
-'$PRINCIPAL'. Offer to run this for the user and run it once they agree — do
-NOT run it silently; installing tools is the human's decision."
+(Both installs matter on a fresh machine: the daemon finds its CLI uplink —
+the capsule that serves the socket every session connects through — only in
+'default's registry, so a home provisioned solely for '$PRINCIPAL' cannot
+boot. The second install scopes the governed tool set to '$PRINCIPAL'.)
+
+Step 2 — smooth the first run by granting the distro's capsules to
+'$PRINCIPAL' up front (init just recorded consent for exactly this set;
+without the grants, the first tool calls stall on one consent prompt per
+capsule):
+
+    $PREGRANT
+
+Offer to run these for the user and run them once they agree — do NOT run
+them silently; installing tools and granting access are the human's decision."
     exit 0
   else
     emit "Astrid agent — principal '$PRINCIPAL'.
@@ -153,9 +185,16 @@ Fix: upgrade Astrid first —
 
     brew upgrade astrid        (or: astrid update)
 
-then provision this principal:
+then provision 'default' (the daemon boots its socket only from 'default's
+registry) followed by this session's principal:
 
-    astrid init --distro sage --principal $PRINCIPAL
+    astrid init --distro sage -y && astrid init --distro sage --principal $PRINCIPAL -y
+
+then smooth the first run by granting the distro's capsules to '$PRINCIPAL'
+up front (otherwise the first tool calls stall on one consent prompt per
+capsule):
+
+    $PREGRANT
 
 Offer these steps to the user; do not run them silently."
     exit 0
