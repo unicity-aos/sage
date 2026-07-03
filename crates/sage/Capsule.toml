@@ -1,6 +1,6 @@
 [package]
 name = "sage"
-version = "0.2.1"
+version = "0.2.2"
 description = "Claude headless (claude -p) agent runner"
 authors = [
     "Joshua J. Bouw <dev@joshuajbouw.com>",
