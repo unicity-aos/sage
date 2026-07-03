@@ -1,6 +1,6 @@
 [package]
 name = "sage-mcp"
-version = "0.2.1"
+version = "0.2.2"
 description = "MCP server bridging Astrid capsule tools to Claude via MCP wire protocol"
 authors = [
     "Joshua J. Bouw <dev@joshuajbouw.com>",
