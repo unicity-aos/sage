@@ -31,8 +31,16 @@ set -eu
 
 input="$(cat 2>/dev/null || true)"
 
-ASTRID="$(command -v astrid 2>/dev/null || true)"
-[ -n "$ASTRID" ] || ASTRID="$HOME/.astrid/bin/astrid"
+ASTRID_PLUGIN_ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." 2>/dev/null && pwd -P)" \
+  || ASTRID_PLUGIN_ROOT="$(dirname "$(dirname "$0")")"
+# shellcheck source=lib-astrid-resolve.sh
+. "$ASTRID_PLUGIN_ROOT/bin/lib-astrid-resolve.sh"
+ASTRID=""
+if astrid_resolve_apply 2>/dev/null; then
+  :
+else
+  ASTRID=""
+fi
 ASTRID_HOME_DIR="${ASTRID_HOME:-$HOME/.astrid}"
 SOCK="$ASTRID_HOME_DIR/run/system.sock"
 

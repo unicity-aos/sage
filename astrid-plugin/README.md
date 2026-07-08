@@ -53,12 +53,36 @@ the same `astrid mcp serve` surface.
 
 ## Prerequisites
 
-- The **Astrid runtime** (`astrid` + `astrid-daemon`) on `PATH` or at
-  `~/.astrid/bin/`, **from a revision that has `astrid mcp serve`**. Don't have
-  it? You no longer have to seek it out: the plugin ships `bin/astrid-install`
-  (Homebrew, or a prebuilt release binary) and the SessionStart doctor offers to
-  run it for you when it's missing — so the runtime is not a hard prerequisite.
-  (Or install it yourself: `brew install unicity-astrid/tap/astrid`.)
+- The **Astrid runtime** (`astrid` + `astrid-daemon`) as a matching pair,
+  **from a revision that has `astrid mcp serve`**. Resolution order (first
+  hit wins):
+  1. `ASTRID_BIN` + `ASTRID_DAEMON` (both executable)
+  2. `ASTRID_BIN_ROOT` env (directory containing both binaries)
+  3. `ASTRID_BIN_ROOT` in this plugin's `.mcp.json` `env` block
+  4. Nearby worktree build: walk up from cwd / plugin root for
+     `core/target/{debug,release}` or `target/{debug,release}`
+  5. Install locations: `~/.cargo/bin`, `~/.astrid/bin`, Homebrew, `/usr/local/bin`, PATH
+
+  Dev checkouts therefore prefer a local `core/target/debug` over a stale
+  Homebrew install. If a daemon is already running from a *different* binary
+  than the one resolved, `bin/astrid-up` refuses to attach (fail-closed) and
+  tells you to stop it first — mixed CLI/daemon pairs are a common cause of
+  MCP handshake failures.
+
+  Don't have a runtime? The plugin ships `bin/astrid-install` (Homebrew, or a
+  prebuilt release binary) and the SessionStart doctor offers to run it when
+  it's missing — so the runtime is not a hard prerequisite.
+  (Or: `brew install unicity-astrid/tap/astrid`.)
+
+  **Pin a worktree build explicitly:**
+
+  ```jsonc
+  // astrid-plugin/.mcp.json — env block
+  "env": {
+    "ASTRID_BIN_ROOT": "/path/to/astrid/core/target/debug"
+  }
+  ```
+
 - The **sage-mcp broker** capsule loaded in the daemon (it answers
   `astrid.v1.request.mcp.*`). Without it, the server connects but lists no
   tools. `/astrid:doctor` tells you if it's missing.

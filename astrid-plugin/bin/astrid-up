@@ -16,7 +16,14 @@
 # do NOT use `astrid start`, which forces PERSISTENT mode (stays up until
 # `astrid stop`). If a daemon is already running (persistent or ephemeral,
 # e.g. a second concurrent Claude session, or one you started by hand) we
-# reuse it untouched; the connection counter ref-counts the shared daemon.
+# reuse it untouched — but ONLY when it is the same binary we resolved.
+# A mismatched binary (Homebrew daemon vs worktree debug CLI) fails closed
+# with a clear recovery path.
+#
+# BINARY RESOLUTION: shared with the doctor and HUD via lib-astrid-resolve.sh.
+# Prefers ASTRID_BIN{,_ROOT} / .mcp.json / a nearby core/target/{debug,release}
+# pair over PATH/Homebrew, so dev worktrees are not silently pinned to a stale
+# release install. Ported from the Sibyl (Codex) plugin.
 #
 # stdout DISCIPLINE: the MCP transport owns stdout — only the JSON-RPC
 # stream produced by `astrid mcp serve` may go there. Everything this
@@ -26,26 +33,38 @@ set -eu
 
 log() { printf 'astrid-up: %s\n' "$*" >&2; }
 
-# Resolve the astrid binary: PATH first, then the default install location.
-ASTRID="$(command -v astrid 2>/dev/null || true)"
-[ -n "$ASTRID" ] || ASTRID="$HOME/.astrid/bin/astrid"
-if [ ! -x "$ASTRID" ]; then
-  # Astrid isn't installed. We deliberately do NOT install it from here: this
-  # process IS the MCP stdio server (no TTY, stdout is the JSON-RPC transport),
-  # so prompting for consent is impossible and a long install would wedge MCP
-  # startup or corrupt the protocol framing. Point at the explicit bootstrapper
-  # instead — the SessionStart doctor surfaces the same, so Claude can offer to
-  # run it in-conversation, which is where install consent belongs.
-  INSTALLER="$(dirname "$0")/astrid-install"
-  log "the 'astrid' runtime is not installed (no binary on PATH or at $HOME/.astrid/bin/astrid)."
+# Plugin root = parent of this script's directory (bin/ → plugin/).
+ASTRID_PLUGIN_ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." 2>/dev/null && pwd -P)" \
+  || ASTRID_PLUGIN_ROOT="$(dirname "$(dirname "$0")")"
+# shellcheck source=lib-astrid-resolve.sh
+. "$ASTRID_PLUGIN_ROOT/bin/lib-astrid-resolve.sh"
+
+if ! astrid_resolve_apply; then
+  # Astrid isn't installed / not buildable from this tree. We deliberately do
+  # NOT install it from here: this process IS the MCP stdio server (no TTY,
+  # stdout is the JSON-RPC transport), so prompting for consent is impossible
+  # and a long install would wedge MCP startup or corrupt the protocol framing.
+  # Point at the explicit bootstrapper instead — the SessionStart doctor
+  # surfaces the same, so Claude can offer to run it in-conversation.
+  INSTALLER="$ASTRID_PLUGIN_ROOT/bin/astrid-install"
+  log "could not find an executable astrid + astrid-daemon pair."
+  log "looked for ASTRID_BIN/ASTRID_DAEMON, ASTRID_BIN_ROOT, .mcp.json ASTRID_BIN_ROOT,"
+  log "nearby core/target/{debug,release}, ~/.astrid/bin, Homebrew, and PATH."
   if [ -x "$INSTALLER" ]; then
-    log "install it with this plugin's bootstrapper, then start a new session:"
+    log "install a release with this plugin's bootstrapper, then start a new session:"
     log "    $INSTALLER"
     log "  (or: brew install unicity-astrid/tap/astrid)"
+    log "for a worktree debug build: cargo build -p astrid-cli -p astrid-daemon"
+    log "  then set ASTRID_BIN_ROOT=<repo>/core/target/debug (or re-launch from that tree)."
   else
     log "install it (brew install unicity-astrid/tap/astrid), then start a new session."
   fi
   exit 127
+fi
+
+if [ "${ASTRID_SOURCE:-}" = "dev" ] || [ "${ASTRID_SOURCE:-}" = "bin-root" ] \
+  || [ "${ASTRID_SOURCE:-}" = "mcp-config" ] || [ "${ASTRID_SOURCE:-}" = "direct" ]; then
+  log "using Astrid from ${ASTRID_SOURCE}: $ASTRID"
 fi
 
 # The readiness sentinel the daemon writes once every capsule is loaded and
@@ -53,6 +72,8 @@ fi
 # ASTRID_HOME, default ~/.astrid).
 ASTRID_HOME_DIR="${ASTRID_HOME:-$HOME/.astrid}"
 READY="$ASTRID_HOME_DIR/run/system.ready"
+SOCK="$ASTRID_HOME_DIR/run/system.sock"
+PID_FILE="$ASTRID_HOME_DIR/run/system.pid"
 
 # Liveness probe. `astrid status` exits 0 whether the daemon is up OR down
 # (it just prints a human line), so the exit code is useless here — we match
@@ -62,23 +83,93 @@ READY="$ASTRID_HOME_DIR/run/system.ready"
 # and `mcp serve` connects to the daemon that is already up.
 daemon_live() { "$ASTRID" status 2>/dev/null | grep -q '(PID'; }
 
-if ! daemon_live; then
-  # No reachable daemon — boot one in EPHEMERAL mode so it self-cleans.
-  ASTRID_BIN_DIR="$(dirname "$ASTRID")"
-  DAEMON="$ASTRID_BIN_DIR/astrid-daemon"
-  [ -x "$DAEMON" ] || DAEMON="$(command -v astrid-daemon 2>/dev/null || true)"
-  if [ -z "$DAEMON" ] || [ ! -x "$DAEMON" ]; then
-    log "no daemon running and cannot find 'astrid-daemon' to boot one (looked next to $ASTRID and on PATH)."
+canonical_path() {
+  path="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    realpath "$path" 2>/dev/null && return 0
+  fi
+  dir="$(dirname "$path")"
+  base="$(basename "$path")"
+  (CDPATH= cd -- "$dir" >/dev/null 2>&1 && printf '%s/%s\n' "$(pwd -P)" "$base") \
+    || printf '%s\n' "$path"
+}
+
+# system.pid format: line 1 = pid, line 2 = absolute path of the running daemon.
+daemon_pid_binary() {
+  sed -n '2p' "$PID_FILE" 2>/dev/null || true
+}
+
+daemon_pid_live() {
+  [ -f "$PID_FILE" ] || return 1
+  pid="$(sed -n '1p' "$PID_FILE" 2>/dev/null | sed 's/[^0-9].*$//')"
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null
+}
+
+daemon_matches_selected_binary() {
+  running="$(daemon_pid_binary)"
+  # Older daemons may not write the binary path; skip the check rather than
+  # false-positive a mismatch.
+  [ -n "$running" ] || return 0
+  [ "$(canonical_path "$running")" = "$(canonical_path "$ASTRID_DAEMON")" ]
+}
+
+ensure_daemon_binary_matches() {
+  if daemon_matches_selected_binary; then
+    return 0
+  fi
+  log "Astrid daemon is already running from a different binary:"
+  log "  running:  $(daemon_pid_binary)"
+  log "  selected: $ASTRID_DAEMON"
+  log "stop the running daemon (\`astrid stop\` / kill the PID), then reconnect the MCP server."
+  exit 1
+}
+
+clear_stale_daemon_run_files() {
+  rm -f "$SOCK" "$PID_FILE" "$READY" \
+    "$ASTRID_HOME_DIR/run/system.token" 2>/dev/null || true
+}
+
+ensure_daemon_ready() {
+  # Reuse a live daemon only when it matches the resolved binary. Otherwise
+  # refuse — mixing a Homebrew daemon with a worktree CLI (or vice versa) is
+  # how MCP handshakes die mid-initialize with opaque connection-closed errors.
+  if daemon_pid_live; then
+    ensure_daemon_binary_matches
+    i=0
+    while [ "$i" -lt 80 ]; do
+      if [ -S "$SOCK" ] && [ -e "$READY" ]; then
+        # Prefer the status round-trip when cheap, but markers alone are enough
+        # to proceed into mcp serve (serve has its own handshake).
+        return 0
+      fi
+      sleep 0.25 2>/dev/null || sleep 1
+      i=$((i + 1))
+    done
+    log "daemon process exists but readiness markers are incomplete; not starting a second daemon."
+    log "recover the existing daemon (or \`astrid stop\`), then reconnect the MCP server."
+    exit 1
+  fi
+
+  # Stale sock/pid/ready from a dead process: clear before boot so we don't
+  # attach to a ghost socket or refuse to bind.
+  if [ -S "$SOCK" ] || [ -f "$PID_FILE" ] || [ -e "$READY" ]; then
+    log "clearing stale Astrid daemon run files before startup..."
+    clear_stale_daemon_run_files
+  fi
+
+  if [ ! -x "$ASTRID_DAEMON" ]; then
+    log "no daemon running and cannot find 'astrid-daemon' to boot one (resolved CLI: $ASTRID)."
     log "start one yourself with: astrid start"
     exit 127
   fi
 
-  log "no daemon running — booting one (ephemeral, self-cleaning)..."
+  log "no daemon running — booting one (ephemeral, self-cleaning) from $ASTRID_DAEMON..."
   # Detach via a subshell that exits immediately, so the daemon reparents to
   # init right away and outlives this wrapper (and the `mcp serve` it execs
   # into) — exactly how the CLI's own spawn_daemon detaches it. No controlling
   # stdio; both streams silenced so nothing can reach the MCP stdout stream.
-  ( "$DAEMON" --ephemeral </dev/null >/dev/null 2>&1 & )
+  ( "$ASTRID_DAEMON" --ephemeral </dev/null >/dev/null 2>&1 & )
 
   # Wait for the daemon to become ready. Budget ~22s: comfortably under Claude
   # Code's hard MCP-connect abort (measured in the MCP log at 30s after this
@@ -109,7 +200,8 @@ if ! daemon_live; then
 
   i=0
   while [ "$i" -lt "$poll_max" ]; do
-    if [ -e "$READY" ] && daemon_live; then
+    if daemon_pid_live && [ -e "$READY" ] && [ -S "$SOCK" ]; then
+      ensure_daemon_binary_matches
       break
     fi
     # Heartbeat every ~5s so the MCP log shows the boot is progressing, not
@@ -123,7 +215,7 @@ if ! daemon_live; then
     i=$((i + 1))
   done
 
-  if ! daemon_live; then
+  if ! daemon_pid_live || [ ! -e "$READY" ]; then
     # Expiry. We deliberately do NOT best-effort `exec astrid mcp serve` here and
     # let its uplink connect ride out a late boot. VERIFIED read-only against the
     # shipped CLI (astrid-cli `mcp serve` -> astrid-uplink `SocketClient::connect`):
@@ -149,7 +241,9 @@ if ! daemon_live; then
     log "If it still fails after that, check the logs under $ASTRID_HOME_DIR/log."
     exit 1
   fi
-fi
+}
+
+ensure_daemon_ready
 
 # Resolve the principal this session will act as. Claude Code expands the
 # `${user_config.principal}` arg from .mcp.json: a configured value arrives as
@@ -178,6 +272,12 @@ if [ "${1:-}" = "--principal" ] && [ -z "$PRINCIPAL" ]; then
   [ "$#" -gt 0 ] && shift
   PRINCIPAL="$LEAST_AUTHORITY_PRINCIPAL"
   set -- --principal "$PRINCIPAL" "$@"
+fi
+
+# Unexpanded plugin placeholder (some hosts leave the literal in place).
+if [ "$PRINCIPAL" = '${user_config.principal}' ]; then
+  PRINCIPAL="$LEAST_AUTHORITY_PRINCIPAL"
+  set -- --principal "$PRINCIPAL"
 fi
 
 # Publish the resolved session principal for the read-only display surfaces
