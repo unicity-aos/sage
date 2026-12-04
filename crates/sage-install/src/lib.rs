@@ -214,7 +214,8 @@ const CAPSULE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// - v1: `.mcp.json` registers the `sage` MCP server (`astrid mcp serve --principal <id>`); claude executes `mcp__sage__*` tools directly against it.
 /// - v2: `settings.local.json` `PreToolUse` carries a second hook handler — a `type:"mcp_tool"` gate that asks the sage-mcp broker for a binding allow/deny decision on each native tool call (governance beyond the observe-only `astrid-emit` plane).
 /// - v3: also stage `.claude/managed-settings.json` — the un-strippable MANAGED-tier body (the policy gate hook + permission/sandbox/auth lockdown) the host mounts into Claude's OS managed-settings path (core #881); inert until mounted.
-const ARTIFACT_VERSION: u32 = 3;
+/// - v4: pin the generated MCP command to the `sage-mcp` broker so existing installs reconcile after the core selector rollout.
+const ARTIFACT_VERSION: u32 = 4;
 
 /// True when a cache-hit marker's recorded artifact shape predates the
 /// current [`ARTIFACT_VERSION`], so the on-disk `.claude/` files must be
@@ -779,6 +780,11 @@ mod tests {
     fn current_and_future_artifact_versions_are_not_stale() {
         assert!(!artifact_is_stale(ARTIFACT_VERSION));
         assert!(!artifact_is_stale(ARTIFACT_VERSION + 1));
+    }
+
+    #[test]
+    fn previous_mcp_command_artifact_is_stale() {
+        assert!(artifact_is_stale(3));
     }
 
     /// A freshly-written marker round-trips the current `artifact_version`
