@@ -253,10 +253,17 @@ ensure_daemon_ready
 # blank-principal handling below), NOT the admin `default`.
 LEAST_AUTHORITY_PRINCIPAL="claude-code"
 PRINCIPAL=""
-[ "${1:-}" = "--principal" ] && PRINCIPAL="${2:-}"
+if [ "${1:-}" = "--principal" ]; then
+  case "${2:-}" in
+    ""|--*|"\${user_config.principal}") ;;
+    *) PRINCIPAL="$2" ;;
+  esac
+fi
 
-# Blank principal: the operator cleared `${user_config.principal}`, which Claude
-# Code collapses to a lone `--principal` with no value. Do NOT fall through to
+# Blank or unexpanded principal: Claude Code may drop the value after
+# `--principal` or leave `${user_config.principal}` literally. Preserve later
+# flags such as `--broker` while defaulting to the least-authority identity.
+# Do NOT fall through to
 # `astrid mcp serve`'s bare resolution (context::resolve_agent → active agent
 # context, else `default`): `default` is the ADMIN bootstrap identity, so a
 # cleared principal would silently serve the governed Claude with admin
@@ -269,15 +276,14 @@ PRINCIPAL=""
 # `set -eu`.)
 if [ "${1:-}" = "--principal" ] && [ -z "$PRINCIPAL" ]; then
   shift
-  [ "$#" -gt 0 ] && shift
+  if [ "$#" -gt 0 ]; then
+    case "$1" in
+      --*) ;;
+      *) shift ;;
+    esac
+  fi
   PRINCIPAL="$LEAST_AUTHORITY_PRINCIPAL"
   set -- --principal "$PRINCIPAL" "$@"
-fi
-
-# Unexpanded plugin placeholder (some hosts leave the literal in place).
-if [ "$PRINCIPAL" = '${user_config.principal}' ]; then
-  PRINCIPAL="$LEAST_AUTHORITY_PRINCIPAL"
-  set -- --principal "$PRINCIPAL"
 fi
 
 # Publish the resolved session principal for the read-only display surfaces

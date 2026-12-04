@@ -39,7 +39,7 @@ pub(crate) fn settings_path() -> String {
 }
 
 /// Path to `.claude/.mcp.json` — registers the `sage` MCP server
-/// (`astrid mcp serve --principal <id>`) that claude calls `mcp__sage__*`
+/// (`astrid mcp serve --principal <id> --broker sage-mcp`) that claude calls `mcp__sage__*`
 /// tools against. See [`mcp_json`] for the body.
 pub(crate) fn mcp_path() -> String {
     "home://.claude/.mcp.json".to_string()
@@ -633,7 +633,7 @@ pub(crate) fn managed_settings_json(cfg: &PrincipalConfig) -> serde_json::Value 
 /// `.claude/.mcp.json` body for the given principal config.
 ///
 /// Registered identically in BOTH modes: the `sage` MCP server as
-/// `astrid mcp serve --principal <principal_id>` — the stdio MCP server
+/// `astrid mcp serve --principal <principal_id> --broker sage-mcp` — the stdio MCP server
 /// that fronts the daemon's sage-mcp broker (unicity-astrid/astrid#880).
 /// `principal_id` is the sanitised invoking principal, baked in so the
 /// server stamps the right identity on its broker requests (`astrid mcp
@@ -663,7 +663,7 @@ pub(crate) fn mcp_json(_cfg: &PrincipalConfig, principal_id: &str) -> serde_json
         MCP_SERVER_NAME.to_string(),
         serde_json::json!({
             "command": "astrid",
-            "args": ["mcp", "serve", "--principal", principal_id],
+            "args": ["mcp", "serve", "--principal", principal_id, "--broker", "sage-mcp"],
             "env": {}
         }),
     );
@@ -1172,8 +1172,15 @@ mod tests {
                 .unwrap_or_default();
             assert_eq!(
                 args,
-                vec!["mcp", "serve", "--principal", "alice"],
-                "headless ({am:?}): sage server must be `astrid mcp serve --principal <id>` with the baked principal"
+                vec![
+                    "mcp",
+                    "serve",
+                    "--principal",
+                    "alice",
+                    "--broker",
+                    "sage-mcp"
+                ],
+                "headless ({am:?}): sage server must select its broker and bake in the principal"
             );
         }
     }
@@ -1197,8 +1204,15 @@ mod tests {
                 .unwrap_or_default();
             assert_eq!(
                 args,
-                vec!["mcp", "serve", "--principal", "alice"],
-                "repl ({am:?}): server must be `astrid mcp serve --principal <id>`"
+                vec![
+                    "mcp",
+                    "serve",
+                    "--principal",
+                    "alice",
+                    "--broker",
+                    "sage-mcp"
+                ],
+                "repl ({am:?}): server must select its broker and bake in the principal"
             );
         }
     }

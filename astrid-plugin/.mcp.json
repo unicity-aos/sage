@@ -2,7 +2,7 @@
   "mcpServers": {
     "astrid": {
       "command": "${CLAUDE_PLUGIN_ROOT}/bin/astrid-up",
-      "args": ["--principal", "${user_config.principal}"],
+      "args": ["--principal", "${user_config.principal}", "--broker", "sage-mcp"],
       "env": {}
     }
   }
